@@ -11,9 +11,75 @@ from datetime import timedelta
 import pytz
 import math
 from functools import reduce
+import io
+import time
+import zipfile
+import dateutil.parser
 import mano
 import mano.sync as msync
 import requests
+
+
+def download_with_progress(url, data, label, timeout=None, allow_redirects=False):
+    """POST to the Beiwe API and stream the response, showing a progress bar.
+
+    If the server says how big the download is (the Content-Length header), this
+    shows a percentage bar; otherwise it shows how many MB have arrived so far. The
+    server can't report its own preparation progress, so before the first byte
+    arrives this only says "waiting for server". Returns (response, content as bytes).
+    Same helper as in forest_validation.ipynb.
+    """
+    start = time.time()
+    print(f"{label}: waiting for server...", end="", flush=True)
+    with requests.post(url, data=data, stream=True, allow_redirects=allow_redirects,
+                       timeout=timeout) as response:
+        # A compressed response's Content-Length is the compressed size, which
+        # wouldn't match the bytes counted below, so only trust it uncompressed.
+        total = 0 if response.headers.get("Content-Encoding") else int(response.headers.get("Content-Length") or 0)
+        chunks, downloaded, last_print = [], 0, 0.0
+        for chunk in response.iter_content(chunk_size=256 * 1024):
+            chunks.append(chunk)
+            downloaded += len(chunk)
+            now = time.time()
+            if now - last_print >= 0.5:  # don't flood the output
+                last_print = now
+                elapsed = now - start
+                if total:
+                    share = min(downloaded / total, 1.0)
+                    bar = "█" * int(share * 20) + "░" * (20 - int(share * 20))
+                    progress = f"[{bar}] {share:4.0%} {downloaded / 1e6:.1f}/{total / 1e6:.1f} MB"
+                else:
+                    progress = f"{downloaded / 1e6:.1f} MB downloaded"
+                print(f"\r{label}: {progress} ({elapsed:.0f}s)    ", end="", flush=True)
+        content = b"".join(chunks)
+    print(f"\r{label}: downloaded {downloaded / 1e6:.1f} MB in {time.time() - start:.1f}s" + " " * 30)
+    return response, content
+
+
+def download_participant_zip(keyring, study_id, user_id, data_streams, time_start, time_end, label):
+    """Same request as mano.sync.download, but with a progress bar.
+
+    mano.sync.download only shows a spinner, so this sends the identical
+    /get-data/v1 request itself through download_with_progress. Like mano, it
+    returns None when the server has no data (404) and raises mano.APIError on
+    any other error.
+    """
+    payload = {
+        "access_key": keyring["ACCESS_KEY"],
+        "secret_key": keyring["SECRET_KEY"],
+        "study_id": study_id,
+        "user_ids": user_id,
+        "data_streams": data_streams or [],
+        "time_start": dateutil.parser.parse(time_start).strftime(mano.TIME_FORMAT),
+        "time_end": dateutil.parser.parse(time_end).strftime(mano.TIME_FORMAT),
+    }
+    url = keyring["URL"].rstrip("/") + "/get-data/v1"
+    response, content = download_with_progress(url, payload, label, allow_redirects=True)
+    if response.status_code == requests.codes.NOT_FOUND:
+        return None
+    if response.status_code != requests.codes.OK:
+        raise mano.APIError(f"response not ok ({response.status_code}) {response.url}")
+    return zipfile.ZipFile(io.BytesIO(content))
 
 space =  '    '
 branch = '│   '
@@ -183,19 +249,22 @@ def download_data(keyring, study_id, download_folder, tz_str: str = "UTC", users
         
             
     
-    for u in users:
+    all_start = time.time()
+    print(f'Downloading data for {len(users)} participant(s)...')
+    for n, u in enumerate(users, start=1):
+        label = f'[{n}/{len(users)}] {u}'
         zf = None
         download_success = False
         num_tries = 0
         while not download_success:
             try:
-                print(f'Downloading data for {u}')
-                zf = msync.download(keyring, study_id, u, data_streams, time_start = time_start, time_end = time_end)
+                zf = download_participant_zip(keyring, study_id, u, data_streams,
+                                              time_start, time_end, label)
                 if zf is not None:
                     zf.extractall(download_folder)
                 download_success = True
             except requests.exceptions.ChunkedEncodingError:
-                print(f'Network failed in download of {u}, try {num_tries}')
+                print(f'\nNetwork failed in download of {u}, try {num_tries}')
                 num_tries = num_tries + 1
             except KeyboardInterrupt:
                 print("Someone closed the program")
@@ -209,6 +278,7 @@ def download_data(keyring, study_id, download_folder, tz_str: str = "UTC", users
                 print(f"Too many failures; skipping user {u}")
         if zf is None:
             print(f'No data for {u}; nothing written')
+    print(f'Done: downloaded {len(users)} participant(s) in {(time.time() - all_start) / 60:.1f} min')
 
 def call_api(endpoint, study_id, access_key, secret_key):
     '''
@@ -229,10 +299,9 @@ def call_api(endpoint, study_id, access_key, secret_key):
     '''
     # make a post request to the get-participant-upload-history/v1 endpoint, including the api key,
     # secret key, and participant_id as post parameters.
-    t_start = datetime.now()
-    print("Starting request at", t_start, flush=True)
-    response = requests.post(
+    response, raw_output = download_with_progress(
         endpoint,
+        label="Summary statistics",
         
         # refine your parameters here
         data={
@@ -250,13 +319,9 @@ def call_api(endpoint, study_id, access_key, secret_key):
             # etc.
             
         },
-        allow_redirects=False,
     )
-    t_end = datetime.now()
-    print("Request completed at", t_end.isoformat(), "duration:", (t_end - t_start).total_seconds(), "seconds")
-    
+
     status_code = response.status_code
-    raw_output = response.content
     
     # the rest is just some sanity checking to make sure the your request worked and give you basic
     # feedback.
@@ -276,11 +341,11 @@ def call_api(endpoint, study_id, access_key, secret_key):
         "Encountered HTTP redirect, you may have forgotten the s in https. first 100 bytes of response:\n" \
         f"{raw_output[:100]}"
     
-    assert response.content != b"", "No data was returned by the server..."
+    assert raw_output != b"", "No data was returned by the server..."
     
     print("Testing whether it is valid json...")
     try:
-        json_response = orjson.loads(response.content)
+        json_response = orjson.loads(raw_output)
         print("JSON successfully loadded into variable `json_response`")
     except orjson.JSONDecodeError:
         print("Not valid JSON - which may or may not be an issue! Here is the raw output of the first 100 bytes:")
